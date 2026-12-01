@@ -425,6 +425,13 @@ UsbTransport::~UsbTransport() {
                    "BEFORE libusb_close/libusb_exit; see the teardown order in "
                    "examples/common/DeviceSession.h");
   quiesce_tx();
+  std::lock_guard<std::mutex> lk(_tx_mu);
+  for (auto &slot : _tx_slots) {
+    if (!slot.in_use && slot.transfer) {
+      libusb_free_transfer(slot.transfer);
+      slot.transfer = nullptr;
+    }
+  }
 }
 
 /* ---- pipelined register writes ------------------------------------------
@@ -1171,22 +1178,15 @@ void UsbTransport::discover_endpoints() {
 }
 
 void UsbTransport::transfer_callback(struct libusb_transfer *transfer) {
-  auto *self = static_cast<UsbTransport *>(transfer->user_data);
+  auto *slot = static_cast<TxSlot *>(transfer->user_data);
+  auto *self = slot->self;
   if (transfer->status == LIBUSB_TRANSFER_COMPLETED &&
       transfer->actual_length == transfer->length) {
     DVR_DEBUG(self->_logger, "Packet sent successfully, length: {}",
               transfer->length);
   } else {
-    /* Re-clear_halt ONLY on a genuine endpoint STALL — the rare mid-stream
-     * hardware stall (e.g. NDP generation on some xhci hosts) the wedge path
-     * exists for. TX transfers use an infinite timeout, so a spurious
-     * TIMED_OUT should not occur, and treating every non-OK completion as a
-     * wedge would fire a ~ms clear_halt control transfer per hiccup — a
-     * clear_halt storm — now that completions are actually reaped. */
     if (transfer->status == LIBUSB_TRANSFER_STALL)
       self->_tx_wedged.store(true, std::memory_order_relaxed);
-    /* A CANCELLED completion is quiesce_tx doing its job, not a failure —
-     * counting it would show phantom drops at the end of every session. */
     if (transfer->status != LIBUSB_TRANSFER_CANCELLED) {
       if (transfer->actual_length > 0 &&
           transfer->actual_length < transfer->length)
@@ -1208,21 +1208,14 @@ void UsbTransport::transfer_callback(struct libusb_transfer *transfer) {
           .f("timeout", transfer->status == LIBUSB_TRANSFER_TIMED_OUT);
     }
   }
+  const auto endpoint = transfer->endpoint & 0x0f;
   {
     std::lock_guard<std::mutex> lk(self->_tx_mu);
-    auto &live = self->_tx_live;
-    auto it = std::find(live.begin(), live.end(), transfer);
-    if (it != live.end())
-      live.erase(it);
+    slot->in_use = false;
+    self->_tx_free_slots.push_back(slot->index);
   }
-  /* The payload is transport-owned (allocated in tx_async) — free it with the
-   * allocator that made it, never libusb's LIBUSB_TRANSFER_FREE_BUFFER: on
-   * Windows a separately-linked libusb frees onto a different CRT heap. */
-  const auto endpoint = transfer->endpoint & 0x0f;
-  std::free(transfer->buffer);
-  libusb_free_transfer(transfer);
-  /* Last, so a quiesce_tx loop that sees _tx_inflight == 0 knows every buffer
-   * and transfer is already freed and nothing more will touch this object. */
+  /* Last, so a quiesce_tx loop that sees _tx_inflight == 0 knows every slot
+   * has been returned and nothing more will touch this object. */
   self->_tx_async_completed.fetch_add(1, std::memory_order_relaxed);
   self->_tx_ep_inflight[endpoint].fetch_sub(1, std::memory_order_relaxed);
   self->_tx_inflight.fetch_sub(1, std::memory_order_release);
@@ -1234,36 +1227,29 @@ void UsbTransport::quiesce_tx() {
   if (_tx_shutdown.exchange(true, std::memory_order_acq_rel))
     return; /* already quiesced (Stop() then the destructor) */
 
-  /* Snapshot, then cancel outside the lock — libusb_cancel_transfer can
-   * complete the transfer inline, re-entering transfer_callback, which takes
-   * the same mutex. Cancellation is asynchronous: SUCCESS means "unlink
-   * submitted", so the drain below is what actually establishes quiescence.
-   * NOT_FOUND means the transfer already completed — its callback owns the
-   * bookkeeping, so there is nothing to do here. */
   std::vector<libusb_transfer *> pending;
   {
     std::lock_guard<std::mutex> lk(_tx_mu);
-    pending = _tx_live;
+    pending.reserve(kTxPoolSlots);
+    for (auto &slot : _tx_slots) {
+      if (slot.in_use && slot.transfer)
+        pending.push_back(slot.transfer);
+    }
   }
   for (auto *t : pending)
     libusb_cancel_transfer(t);
 
-  /* Drain. Generous deadline: an unlink normally retires in microseconds (or
-   * instantly with NO_DEVICE once the adapter is unplugged), and hanging
-   * teardown forever is worse than reporting the anomaly. */
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (_tx_inflight.load(std::memory_order_acquire) > 0 &&
          std::chrono::steady_clock::now() < deadline) {
     struct timeval tv {0, 20000};
     if (libusb_handle_events_timeout_completed(_ctx, &tv, nullptr) != 0)
-      break; /* context is gone or broken — nothing left to reap with */
+      break;
   }
 
   const int residual = _tx_inflight.load(std::memory_order_acquire);
   if (residual > 0) {
-    /* Proceeding means libusb_close will run with live transfers, which is
-     * undefined behaviour — so say so loudly rather than fail silently. */
     _logger->error("TX quiesce timed out with {} transfer(s) still in flight — "
                    "the USB close that follows is unsafe",
                    residual);
@@ -1274,18 +1260,6 @@ void UsbTransport::quiesce_tx() {
 bool UsbTransport::tx_async(uint8_t tx_ep, uint8_t *packet, size_t length,
                             unsigned timeout_ms) {
   flush_writes();
-  /* Reap completed async-TX transfers before submitting the next one — in the
-   * caller's own thread, so there is no background pump to race libusb
-   * teardown. A non-blocking handle_events (timeout 0) processes every ready
-   * completion, freeing those transfers and draining the kernel URB queue so
-   * this submit doesn't fail with a full queue. This is what the vendor driver
-   * gets for free from the kernel USB core; without it the queue fills, submits
-   * fail, and TX collapses (issue #240). If the in-flight depth is already high
-   * (a fast caller outrunning the air), block briefly to reap — bounded
-   * backpressure that also caps latency. */
-  /* Refused before the pump below, so a late send can't re-enter libusb after
-   * teardown has begun. Counts as neither submitted nor failed: a frame handed
-   * to us after we were told to stop is not a drop. */
   if (_tx_shutdown.load(std::memory_order_acquire) ||
       _tx_needs_reinit.load(std::memory_order_relaxed))
     return false;
@@ -1318,112 +1292,75 @@ bool UsbTransport::tx_async(uint8_t tx_ep, uint8_t *packet, size_t length,
     return false;
   }
 
-  libusb_transfer *transfer = libusb_alloc_transfer(0);
-  if (!transfer) {
+  TxSlot *slot = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(_tx_mu);
+    if (!_tx_pool_ready) {
+      _tx_free_slots.reserve(kTxPoolSlots);
+      for (size_t i = 0; i < kTxPoolSlots; ++i) {
+        _tx_slots[i].self = this;
+        _tx_slots[i].index = i;
+        _tx_slots[i].in_use = false;
+        _tx_free_slots.push_back(kTxPoolSlots - 1 - i);
+      }
+      _tx_pool_ready = true;
+    }
+    if (!_tx_free_slots.empty()) {
+      const size_t idx = _tx_free_slots.back();
+      _tx_free_slots.pop_back();
+      slot = &_tx_slots[idx];
+      slot->in_use = true;
+    }
+  }
+  if (!slot) {
     endpoint_inflight.fetch_sub(1, std::memory_order_relaxed);
-    _logger->error("Failed to allocate transfer");
     return false;
   }
-
-  /* The URB outlives this call by definition (that is what "async" buys), so
-   * it cannot reference the caller's buffer: every caller so far builds its
-   * frame in a local that dies on return. Copy into a transport-owned block,
-   * freed in transfer_callback. One memcpy per frame is far below the
-   * libusb_alloc_transfer above it and the kernel's own copy at submit. */
-  auto *payload = static_cast<uint8_t *>(std::malloc(length));
-  if (!payload) {
-    endpoint_inflight.fetch_sub(1, std::memory_order_relaxed);
-    _logger->error("Failed to allocate TX payload ({} bytes)", length);
-    libusb_free_transfer(transfer);
-    return false;
+  if (!slot->transfer) {
+    slot->transfer = libusb_alloc_transfer(0);
+    if (!slot->transfer) {
+      {
+        std::lock_guard<std::mutex> lk(_tx_mu);
+        slot->in_use = false;
+        _tx_free_slots.push_back(slot->index);
+      }
+      endpoint_inflight.fetch_sub(1, std::memory_order_relaxed);
+      _logger->error("Failed to allocate transfer");
+      return false;
+    }
   }
-  std::memcpy(payload, packet, length);
+  if (slot->buf.size() < length)
+    slot->buf.resize(length);
+  std::memcpy(slot->buf.data(), packet, length);
 
-  /* Recover a bulk-OUT that a prior async TX wedged (TIMED_OUT / stall). Only
-   * the first send used to clear_halt; a mid-stream stall (e.g. hardware NDP
-   * generation on some xhci hosts) then stayed wedged forever. */
   if (_tx_wedged.exchange(false)) {
     int hr = libusb_clear_halt(_dev_handle, tx_ep);
     _logger->info("TX EP 0x{:02X} re-clear_halt after wedge rc={}", (int)tx_ep,
                   hr);
   }
-
-  /* On the FIRST send only, dump the bulk-OUT bytes to compare against
-   * the OOT-driver wire trace. */
-  static bool first_pkt_dump = true;
-  if (first_pkt_dump) {
-    first_pkt_dump = false;
-    /* Clear any HALT state on the TX EP. The fwdl process can leave the
-     * TX EP in a stalled state from the chip side; without clear_halt the
-     * USB controller would NAK every subsequent bulk OUT URB. */
+  const uint16_t ep_bit = static_cast<uint16_t>(1u << (tx_ep & 0x0f));
+  if ((_tx_ep_cleared_mask.fetch_or(ep_bit, std::memory_order_relaxed) & ep_bit) == 0) {
     int chr = libusb_clear_halt(_dev_handle, tx_ep);
     _logger->info("libusb_clear_halt(EP 0x{:02X}) rc={}", (int)tx_ep, chr);
-    size_t dump_len = std::min<size_t>(length, 64);
-    char hex[64 * 2 + 1] = {0};
-    for (size_t k = 0; k < dump_len; ++k) {
-      static const char hd[] = "0123456789abcdef";
-      hex[2 * k] = hd[packet[k] >> 4];
-      hex[2 * k + 1] = hd[packet[k] & 0xF];
-    }
-    _logger->info("first TX bulk-OUT len={} bytes: {}", length, hex);
   }
 
-  /* On the FIRST send only, dump chip state via vendor reads. Surfaces any
-   * register clobber between init-end and first TX (e.g. SetMonitorChannel
-   * could be resetting REG_CR or related). */
-  static bool first_dump = true;
-  if (first_dump) {
-    first_dump = false;
-    uint16_t cr = ctrl_read<uint16_t>(0x0100);
-    uint8_t txpause = ctrl_read<uint8_t>(0x0522);
-    uint32_t txdma_off_chk = ctrl_read<uint32_t>(0x020C);
-    uint32_t fwhw_txq = ctrl_read<uint32_t>(0x0420);
-    uint32_t mcufwdl = ctrl_read<uint32_t>(0x0080);
-    uint32_t hci_susp = ctrl_read<uint32_t>(0xFE10); /* USB suspend ctrl */
-    _logger->info("pre-1st-TX: CR=0x{:04x} TXPAUSE=0x{:02x} TXDMA_OFFC=0x{:08x}",
-                  cr, txpause, txdma_off_chk);
-    _logger->info("pre-1st-TX: FWHW_TXQ=0x{:08x} MCUFWDL=0x{:08x} HCIPWR=0x{:08x}",
-                  fwhw_txq, mcufwdl, hci_susp);
-  }
-
-  /* Infinite timeout (0), like the persistent-ring RX URBs: a TX transfer
-   * waits until the chip accepts it — natural backpressure, not a drop — and
-   * it matches the pre-reaping behaviour (nothing enforced timeouts before).
-   * Over-submission is bounded by the in-flight soft cap above, not by
-   * dropping frames on a timer. `timeout_ms` is kept for the sync path. */
   (void)timeout_ms;
-  libusb_fill_bulk_transfer(transfer, _dev_handle, tx_ep, payload, length,
-                            &UsbTransport::transfer_callback, (void *)this,
+  libusb_fill_bulk_transfer(slot->transfer, _dev_handle, tx_ep, slot->buf.data(),
+                            static_cast<int>(length),
+                            &UsbTransport::transfer_callback, slot,
                             /*timeout=*/0);
-  /* Upstream OOT (rtl8814a/usb/rtl8814au_xmit.c) sets URB_ZERO_PACKET on
-   * every TX URB. libusb equivalent: LIBUSB_TRANSFER_ADD_ZERO_PACKET.
-   * Without it the chip's SuperSpeed bulk OUT controller can wait
-   * indefinitely for transfer-end signaling and NAK every URB until libusb
-   * cancels — matches the usbmon trace we captured: 6977 submitted URBs,
-   * every completion with status=-2 (ENOENT/cancelled), data_len=0. */
-  transfer->flags |= LIBUSB_TRANSFER_ADD_ZERO_PACKET;
-  /* Count the submission here; async completion (incl. TIMED_OUT) is counted
-   * in transfer_callback, a submit error just below. */
+  slot->transfer->flags |= LIBUSB_TRANSFER_ADD_ZERO_PACKET;
   _tx_submitted.fetch_add(1, std::memory_order_relaxed);
-  /* Register and count BEFORE submitting: the completion can be delivered from
-   * another thread's pump the instant the URB is queued, and it must find its
-   * own entry to remove. */
-  {
-    std::lock_guard<std::mutex> lk(_tx_mu);
-    _tx_live.push_back(transfer);
-  }
   _tx_inflight.fetch_add(1, std::memory_order_relaxed);
-  int rc = libusb_submit_transfer(transfer);
+  int rc = libusb_submit_transfer(slot->transfer);
   if (rc == LIBUSB_SUCCESS) {
     DVR_DEBUG(_logger, "Packet sent successfully, length: {}", length);
     return true;
   }
-  /* Never submitted, so no callback will run — undo the bookkeeping here. */
   {
     std::lock_guard<std::mutex> lk(_tx_mu);
-    auto it = std::find(_tx_live.begin(), _tx_live.end(), transfer);
-    if (it != _tx_live.end())
-      _tx_live.erase(it);
+    slot->in_use = false;
+    _tx_free_slots.push_back(slot->index);
   }
   endpoint_inflight.fetch_sub(1, std::memory_order_relaxed);
   _tx_inflight.fetch_sub(1, std::memory_order_relaxed);
@@ -1434,8 +1371,6 @@ bool UsbTransport::tx_async(uint8_t tx_ep, uint8_t *packet, size_t length,
   devourer::Ev(_logger->events(), "tx.fail")
       .f("rc", rc)
       .f("timeout", rc == LIBUSB_ERROR_TIMEOUT);
-  std::free(payload);
-  libusb_free_transfer(transfer);
   return false;
 }
 

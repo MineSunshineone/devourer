@@ -12,7 +12,7 @@ import tempfile
 
 source = (Path(__file__).resolve().parents[1] / 'src/UsbTransport.cpp').read_text()
 body = source.split('bool UsbTransport::tx_async(', 1)[1].split('{', 1)[1]
-body = body.split('  libusb_transfer *transfer', 1)[0]
+body = body.split('  TxSlot *slot', 1)[0]
 code = '''#include <array>
 #include <atomic>
 #include <cassert>

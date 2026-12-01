@@ -133,7 +133,7 @@ public:
       ++evm_n_;
     }
     if (snr_raw != 0) {
-      nf_sum_ += (rssi_raw - 110) - snr_raw / 2.0;
+      nf_2x_sum_ += (rssi_raw - 110) * 2 - snr_raw;
       ++nf_n_;
     }
   }
@@ -158,7 +158,7 @@ public:
       s.evm_valid = true;
     }
     if (nf_n_) {
-      s.nf_mean_dbm = nf_sum_ / static_cast<double>(nf_n_);
+      s.nf_mean_dbm = static_cast<double>(nf_2x_sum_) / (2.0 * static_cast<double>(nf_n_));
       s.nf_valid = true;
     }
     n_ = 0;
@@ -169,7 +169,7 @@ public:
     snr_min_ = 127;
     evm_sum_ = 0;
     evm_n_ = 0;
-    nf_sum_ = 0.0;
+    nf_2x_sum_ = 0;
     nf_n_ = 0;
     return s;
   }
@@ -182,7 +182,7 @@ private:
   uint32_t snr_n_ = 0;
   int32_t evm_sum_ = 0;
   uint32_t evm_n_ = 0;
-  double nf_sum_ = 0.0;
+  int64_t nf_2x_sum_ = 0;
   uint32_t nf_n_ = 0;
 };
 

@@ -60,6 +60,7 @@ option(DEVOURER_PCIE          "PCIe transport via vfio-pci (Linux; RTL8821CE, RT
 # gate, which is unconditional: with it OFF, such an adapter is refused rather
 # than misdetected as Realtek.
 option(DEVOURER_MT7612U       "MediaTek MT7612U / MT7662U (2T2R 11ac USB)"      OFF)
+option(DEVOURER_MINIMAL_LIB   "Omit unused chanmig/sensing/hopset helper modules" OFF)
 
 # Compile-time diagnostics floor (src/logger.h). Calls below the floor —
 # including their argument expressions at DVR_TRACE/DVR_DEBUG sites — compile
@@ -220,37 +221,7 @@ add_library(devourer
     src/LinkHealth.cpp
     src/LinkHealth.h
     src/RxQuality.h
-    src/chanmig/ChannelScore.cpp
-    src/chanmig/ChannelScore.h
-    src/chanmig/MigGate.cpp
-    src/chanmig/MigGate.h
-    src/chanmig/ChannelDef.h
-    src/chanmig/ActiveLink.h
-    src/chanmig/EvidenceStore.h
-    src/chanmig/ScanPlan.h
-    src/chanmig/SurveyRecord.h
-    src/chanmig/SurveyJsonl.h
-    src/chanmig/JsonlLite.h
-    src/chanmig/MigTypes.h
-    src/chanmig/MigWire.h
-    src/chanmig/MigConfig.h
-    src/chanmig/MigClock.h
-    src/chanmig/MigProposer.h
-    src/chanmig/MigResponder.h
-    src/sensing/SenseWindow.h
-    src/sensing/SenseWindow.cpp
-    src/sensing/SurveyFrameAgg.h
-    src/sensing/DwellExecutor.h
-    src/hopset/HopsetState.h
-    src/hopset/HopsetTypes.h
-    src/hopset/HopsetWire.h
     src/StreamTelemetry.h
-    src/hopset/HopsetAuthority.h
-    src/hopset/HopsetFollower.h
-    src/hopset/HopsetPolicy.h
-    src/hopset/HopsetSense.h
-    src/hopset/HopsetFusion.h
-    src/hopset/HopsetEvents.h
     src/IRadio.h
     src/IRtlRadio.h
     src/SignalStop.cpp
@@ -258,15 +229,50 @@ add_library(devourer
     src/WiFiDriver.cpp
     src/WiFiDriver.h
     src/registry_priv.h
-    # LA-mode (phydm logic-analyzer) IQ capture — one implementation serves
-    # all three generations (LaRegs carries the per-chip parameters).
+    # LA-mode (phydm logic-analyzer) IQ capture — used by Jaguar1/2/3.
     src/LaCapture.cpp
     src/LaCapture.h
-    # phydm check_positive table walker — shared by Jaguar1 and Jaguar2
-    # (both use the older addr/value + check_positive table format).
-    src/PhyTableLoader.cpp
-    src/PhyTableLoader.h
 )
+
+if(NOT DEVOURER_MINIMAL_LIB)
+    target_sources(devourer PRIVATE
+        src/chanmig/ChannelScore.cpp
+        src/chanmig/ChannelScore.h
+        src/chanmig/MigGate.cpp
+        src/chanmig/MigGate.h
+        src/chanmig/ChannelDef.h
+        src/chanmig/ActiveLink.h
+        src/chanmig/EvidenceStore.h
+        src/chanmig/ScanPlan.h
+        src/chanmig/SurveyRecord.h
+        src/chanmig/SurveyJsonl.h
+        src/chanmig/JsonlLite.h
+        src/chanmig/MigTypes.h
+        src/chanmig/MigWire.h
+        src/chanmig/MigConfig.h
+        src/chanmig/MigClock.h
+        src/chanmig/MigProposer.h
+        src/chanmig/MigResponder.h
+        src/sensing/SenseWindow.h
+        src/sensing/SenseWindow.cpp
+        src/sensing/SurveyFrameAgg.h
+        src/sensing/DwellExecutor.h
+        src/hopset/HopsetState.h
+        src/hopset/HopsetTypes.h
+        src/hopset/HopsetWire.h
+        src/hopset/HopsetAuthority.h
+        src/hopset/HopsetFollower.h
+        src/hopset/HopsetPolicy.h
+        src/hopset/HopsetSense.h
+        src/hopset/HopsetFusion.h
+        src/hopset/HopsetEvents.h)
+endif()
+
+if(DEVOURER_JAGUAR1 OR DEVOURER_JAGUAR2)
+    target_sources(devourer PRIVATE
+        src/PhyTableLoader.cpp
+        src/PhyTableLoader.h)
+endif()
 
 target_compile_features(devourer PUBLIC cxx_std_20)
 

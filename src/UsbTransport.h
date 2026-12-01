@@ -266,14 +266,22 @@ private:
    * over-submission. */
   std::atomic<int> _tx_inflight{0};
   std::array<std::atomic<int>, 16> _tx_ep_inflight{};
+  std::atomic<uint16_t> _tx_ep_cleared_mask{0};
 
-  /* Submitted-but-not-yet-completed transfers, so quiesce_tx can cancel them
-   * by handle. transfer_callback removes its own entry, and it runs on
-   * whichever thread pumped the event — the submitting one, or another
-   * tx_async caller under DEVOURER_TX_THREADS. Never hold _tx_mu across a
-   * libusb_handle_events call: the callback re-enters and takes it. */
+  static constexpr size_t kTxPoolSlots = 32;
+  struct TxSlot {
+    UsbTransport *self = nullptr;
+    libusb_transfer *transfer = nullptr;
+    std::vector<uint8_t> buf;
+    size_t index = 0;
+    bool in_use = false;
+  };
+  /* Reusable async TX transfer + payload buffer pool. Never hold _tx_mu across
+   * libusb_handle_events: transfer_callback re-enters and takes it. */
   std::mutex _tx_mu;
-  std::vector<libusb_transfer *> _tx_live;
+  std::array<TxSlot, kTxPoolSlots> _tx_slots{};
+  std::vector<size_t> _tx_free_slots;
+  bool _tx_pool_ready = false;
 
   /* Latched by quiesce_tx. Refuses further submissions (and further event
    * pumping) so nothing re-enters libusb once teardown has begun, and makes

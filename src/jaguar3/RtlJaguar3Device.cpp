@@ -2700,6 +2700,7 @@ size_t RtlJaguar3Device::send_packets(const TxPacketView *pkts, size_t count) {
    * cannot give a built frame a different queue from the one its run was cut
    * for. */
   const devourer::AmpduMode am = ampdu_snapshot();
+  std::vector<uint8_t> urb;
   size_t done = 0, ok = 0;
   while (done < count) {
     /* Collect the contiguous run for ONE URB: well-formed frames staying on
@@ -2709,32 +2710,37 @@ size_t RtlJaguar3Device::send_packets(const TxPacketView *pkts, size_t count) {
      * differing radiotap DBM_TX_POWER: a first-seen power value can reprogram
      * an offset bank (0x1e70), which must land between URBs — an already-
      * packed frame would otherwise air at the new bank value. */
-    std::vector<size_t> lens;
+    std::array<size_t, 3> lens{};
+    size_t lens_count = 0;
     int run_chan = 0; /* 0 = no per-packet CHANNEL seen yet (current channel) */
     int run_pwr = INT_MIN; /* INT_MIN = session-default power */
-    /* And the same rule for the ENDPOINT: one URB reaches one endpoint, and
-     * the endpoint is the queue (tx_ep_for_qsel), so data on LOW and
-     * management on HIGH cannot share one. Decided from a peek BEFORE the
-     * build, so no frame is built twice - build_tx_block's side effects (the
-     * CCX report tag, whose continuity is how a dropped report is detected)
-     * must run exactly once per frame. With a DEVOURER_TX_EP override every
-     * frame has the same endpoint and nothing splits. */
     uint8_t run_ep = 0;
-    for (size_t i = done; i < count && lens.size() < lim.max_frames; ++i) {
-      const uint16_t rlen =
-          devourer::radiotap_hdr_len(pkts[i].data, pkts[i].len);
-      if (rlen == 0) {
-        if (lens.empty())
+    for (size_t i = done; i < count && lens_count < lim.max_frames; ++i) {
+      const uint8_t *pkt = pkts[i].data;
+      const size_t plen = pkts[i].len;
+      const uint16_t rlen = devourer::radiotap_hdr_len(pkt, plen);
+      if (rlen == 0 || rlen >= plen) {
+        if (lens_count == 0)
           ++done; /* skip a malformed leading frame (contract: skipped) */
         break;
       }
-      const int want =
-          devourer::radiotap_peek_channel(pkts[i].data, pkts[i].len);
-      const int want_pwr =
-          devourer::radiotap_peek_dbm_tx_power(pkts[i].data, pkts[i].len);
-      const uint8_t want_ep =
-          tx_ep_for_qsel(peek_tx_qsel(pkts[i].data, pkts[i].len, am));
-      if (lens.empty()) {
+      int want = 0;
+      int want_pwr = INT_MIN;
+      auto *rtap_hdr = reinterpret_cast<struct ieee80211_radiotap_header *>(
+          const_cast<uint8_t *>(pkt));
+      struct ieee80211_radiotap_iterator it;
+      if (ieee80211_radiotap_iterator_init(&it, rtap_hdr, rlen, nullptr) == 0) {
+        while (ieee80211_radiotap_iterator_next(&it) == 0) {
+          if (it.this_arg_index == IEEE80211_RADIOTAP_CHANNEL)
+            want = devourer::freq_to_chan(get_unaligned_le16(it.this_arg));
+          else if (it.this_arg_index == IEEE80211_RADIOTAP_DBM_TX_POWER)
+            want_pwr = *reinterpret_cast<const int8_t *>(it.this_arg);
+        }
+      }
+      const uint8_t want_ep = tx_ep_for_qsel(jaguar3::tx_frame_queue(
+          pkt + rlen, plen - rlen, _device.bulk_out_ep_count(), am.enabled,
+          am.tid, _cfg.debug.tx_qsel ? int(*_cfg.debug.tx_qsel) : -1).qsel);
+      if (lens_count == 0) {
         run_chan = want;
         run_pwr = want_pwr;
         run_ep = want_ep;
@@ -2743,37 +2749,30 @@ size_t RtlJaguar3Device::send_packets(const TxPacketView *pkts, size_t count) {
                  want_pwr != run_pwr || want_ep != run_ep) {
         break;
       }
-      lens.push_back(pkts[i].len - rlen);
+      lens[lens_count++] = plen - rlen;
     }
-    if (lens.empty())
+    if (lens_count == 0)
       continue;
 
     const devourer::TxAggPlan plan =
-        devourer::plan_tx_agg(lens.data(), lens.size(), lim);
+        devourer::plan_tx_agg(lens.data(), lens_count, lim);
     if (plan.frames() <= 1) {
-      /* One block (or a frame the URB cap refuses): the classic single-frame
-       * path is byte-identical and uncapped. */
       if (send_one(pkts[done].data, pkts[done].len, am))
         ++ok;
       ++done;
       continue;
     }
 
-    std::vector<uint8_t> urb(plan.total, 0);
+    urb.assign(plan.total, 0);
     size_t built = 0;
     for (size_t k = 0; k < plan.frames(); ++k) {
       const uint8_t poff = (k == 0 && plan.shim) ? 1 : 0;
       if (build_tx_block(pkts[done + k].data, pkts[done + k].len,
                          urb.data() + plan.blocks[k].offset, poff, am) == 0)
-        break; /* pre-validated, so only a defensive bail */
+        break;
       ++built;
     }
     if (built != plan.frames()) {
-      /* Defensive only (the run was pre-validated). The blocks already built
-       * go out one per URB as built - rebuilding them would run
-       * build_tx_block's side effects twice; the frame that failed to build
-       * is dropped (not counted - send_packet would refuse it the same way);
-       * the rest were never built and take the single-frame path. */
       _logger->warn("8822C aggregated TX: frame {} of the batch is malformed "
                     "(build_tx_block refused its radiotap/length) - dropped",
                     done + built);
@@ -2788,45 +2787,14 @@ size_t RtlJaguar3Device::send_packets(const TxPacketView *pkts, size_t count) {
       continue;
     }
 
-    /* First descriptor advertises the block count. Dword7 sits inside the
-     * checksummed span, so re-checksum (idempotent — the checksum field is
-     * re-zeroed first, and the 8822C span extension reads the PKT_OFFSET
-     * field that is already in place). */
     uint8_t *first = urb.data() + plan.blocks[0].offset;
-    /* The endpoint IS the queue, as in send_packet: the URB goes where its
-     * descriptors' QSEL says. The run was already cut at an endpoint change
-     * from a peek that used the same A-MPDU snapshot as the build, so this
-     * re-check of the BUILT descriptors can only fire if peek_tx_qsel and
-     * build_tx_block ever disagree. If it does, the built blocks go out one
-     * per URB on their own descriptors' endpoints - no rebuild, so no second
-     * round of build_tx_block's side effects. */
-    const uint8_t agg_ep = tx_ep_for_descriptor(first);
-    bool one_ep = true;
-    for (size_t k = 1; k < plan.frames() && one_ep; ++k)
-      one_ep = tx_ep_for_descriptor(urb.data() + plan.blocks[k].offset) ==
-               agg_ep;
-    if (!one_ep) {
-      _logger->warn("8822C aggregated TX: built descriptors span endpoints "
-                    "(peek/build mismatch) - sending {} blocks singly",
-                    plan.frames());
-      for (size_t k = 0; k < plan.frames(); ++k)
-        if (send_built_block(urb.data() + plan.blocks[k].offset,
-                             plan.blocks[k].length))
-          ++ok;
-      done += plan.frames();
-      continue;
-    }
+    const uint8_t agg_ep = run_ep;
     SET_TX_DESC_DMA_TXAGG_NUM_8822C(first, plan.frames());
     jaguar3::cal_txdesc_chksum_8822c(first);
 
     const int rc = _device.bulk_send_data_sync_ep(agg_ep, urb.data(),
                                                   urb.size(),
                                                   /*timeout_ms=*/50);
-    /* Full write or nothing submitted: a truncated URB means the chip got a
-     * prefix — some trailing block partial or absent — and there is no way to
-     * say which frames aired, so none may be counted. A genuine short write
-     * (rc >= 0) is rare and actionable, so it is logged; rc < 0 stays quiet
-     * like the single-frame path (NAK-backoff flood). */
     const bool sent_all = rc == static_cast<int>(urb.size());
     if (rc >= 0 && !sent_all)
       _logger->error("8822C aggregated TX short on EP 0x{:02x}: {}/{} "
@@ -3102,48 +3070,19 @@ size_t RtlJaguar3Device::build_tx_block(const uint8_t *packet, size_t length,
   const bool ampdu_data = queue.ampdu;
   SET_TX_DESC_QSEL_8822C(out, queue.qsel);
   if (_cfg.tx.report) {
-    /* DEVOURER_TX_REPORT: SPE_RPT asks the fw for a CCX TX report; the
-     * report echoes SW_DEFINE's low byte, so stamp a rotating tag for
-     * per-frame correlation (src/TxReport.h). The tag goes on EVERY frame
-     * while the request samples every Nth (cfg value = N): the fw's CCX
-     * emission saturates at ~1.3k reports/s, and with the tag continuous a
-     * received-report tag delta other than N is a dropped report. Both
-     * fields sit inside the checksummed span — re-checksum (idempotent). */
     const uint64_t k = _tx_rpt_tag.fetch_add(1);
     SET_TX_DESC_SPE_RPT_8822C(
         out, k % static_cast<uint64_t>(_cfg.tx.report) == 0 ? 1 : 0);
     SET_TX_DESC_SW_DEFINE_8822C(out, static_cast<uint16_t>(k & 0xff));
-    jaguar3::cal_txdesc_chksum_8822c(out);
   }
-  /* Per-frame retry limit from cfg (DEVOURER_TX_RETRY_LIMIT, default 0) —
-   * the fill_data_tx_desc builder hardcodes 12, which floods a busy
-   * half-duplex link. Both fields sit inside the checksummed span. */
   SET_TX_DESC_RTY_LMT_EN_8822C(out, 1);
   SET_TX_DESC_RTS_DATA_RTY_LMT_8822C(out, _cfg.tx.retry_limit);
-  /* RA-group override (DEVOURER_TX_RATEID): the ladder-sweep lever the
-   * retry-ladder probe drives (tests/retry_ladder_probe.sh). Checksummed
-   * span. */
   if (_cfg.debug.tx_rateid)
     SET_TX_DESC_RATE_ID_8822C(out, *_cfg.debug.tx_rateid);
-  /* Retry rate-fallback control (DEVOURER_TX_RETRY_FALLBACK): default leaves
-   * the builder's DISDATAFB (0, except an 8822C 40/80 MHz frame, which the
-   * builder forces to 1 — no ladder there either way) — the fw ladder, MCS-native now that the RA
-   * group is family-correct (MCSx -> MCS(x-1) -> 6M floor; CCK floor at
-   * 2.4 GHz); Off pins retries at the descriptor rate. No floor form (the
-   * RetryFallback note in DeviceConfig.h has the measurement). Same
-   * checksummed span as the retry limit. */
   if (_cfg.tx.retry_fallback == devourer::RetryFallback::Off)
     SET_TX_DESC_DISDATAFB_8822C(out, 1);
-  jaguar3::cal_txdesc_chksum_8822c(out);
   /* `am`: the caller's snapshot of _ampdu (ampdu_snapshot, one per send). */
   if (ampdu_data || _cfg.debug.tx_ampdu_max) {
-    /* A-MPDU descriptor half. The product SetAmpduMode state applies first -
-     * to DATA frames only (AmpduMode.h: aggregation forms on a data queue;
-     * a management frame keeps its queue, retry limit and no AGG_EN) - then
-     * the raw DEVOURER_TX_AMPDU spike knobs override for register-level
-     * experimentation, on every frame. The QSEL half (TID, DEVOURER_TX_QSEL)
-     * was stamped above by jaguar3::tx_qsel(). All inside the checksummed
-     * span — re-checksum once at the end. */
     if (ampdu_data) {
       SET_TX_DESC_AGG_EN_8822C(out, 1);
       SET_TX_DESC_MAX_AGG_NUM_8822C(out, am.max_num & 0x1f);
@@ -3157,15 +3096,12 @@ size_t RtlJaguar3Device::build_tx_block(const uint8_t *packet, size_t length,
       if (_cfg.debug.tx_ampdu_rty)
         SET_TX_DESC_RTS_DATA_RTY_LMT_8822C(out, *_cfg.debug.tx_ampdu_rty);
     }
-    /* A no_agg frame airs alone, after every override above: the MAC would
-     * otherwise fold it into its queue neighbour's PPDU at THAT frame's
-     * rate/bw (RadiotapTxFlags.h). Same queue, so ordering is unchanged. */
     if (no_agg) {
       SET_TX_DESC_AGG_EN_8822C(out, 0);
       SET_TX_DESC_BK_8822C(out, 1);
     }
-    jaguar3::cal_txdesc_chksum_8822c(out);
   }
+  jaguar3::cal_txdesc_chksum_8822c(out);
   const size_t frame_off =
       jaguar3::TXDESC_SIZE_8822C + static_cast<size_t>(pkt_offset) * 8;
   std::memcpy(out + frame_off, packet + radiotap_length, frame_len);

@@ -398,11 +398,13 @@ private:
   bool _tx_data_ok = false;
   std::atomic<uint16_t> _tx_seq{0};
   std::recursive_mutex _tx_packet_mutex;
+  bool send_packet_locked(const uint8_t *packet, size_t length);
   bool _tx_usb_agg_active = false;
   bool _tx_usb_agg_full = false;
   uint8_t _tx_usb_agg_ep = 0;
   uint16_t _tx_usb_agg_count = 0;
   std::vector<uint8_t> _tx_usb_agg_buf;
+  std::vector<uint8_t> _tx_single_buf;
   bool _async_tx = false;
   devourer::AmpduMode _ampdu{};
   bool _ba_cam_armed = false;

@@ -543,7 +543,8 @@ void RtlKestrelDevice::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
     Packet p{}; /* value-initialized: rx_pkt_attrib's plain fields read 0 */
   };
   std::mutex held_mu;
-  std::vector<HeldRx> held;
+  std::vector<HeldRx> held_slots;
+  size_t held_count = 0;
   kestrel::KestrelRxFrame cached_report{};
   kestrel::KestrelPhySts cached_phy{};
   bool has_cached_report = false;
@@ -551,38 +552,34 @@ void RtlKestrelDevice::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
   kestrel::KestrelRxFrame held_hdr; /* the held PPDU's descriptor fields */
   std::chrono::steady_clock::time_point held_since{};
   constexpr auto kHoldMax = std::chrono::milliseconds(2);
-  auto deliver_held = [&](const kestrel::KestrelPhySts *ps) {
-    for (HeldRx &h : held) {
-      Packet &p = h.p;
-      for (int i = 0; i < 4; i++) {
-        p.RxAtrib.rssi[i] = ps ? ps->rssi[i] : 0;
-        p.RxAtrib.snr[i] = ps ? ps->snr[i] : 0;
-        p.RxAtrib.evm[i] = ps ? ps->evm[i] : 0;
-      }
-      /* Window aggregates fold CRC-clean frames only (the Jaguar
-       * convention): a garbled frame's status would bias the means and the
-       * active-chain classification.
-       *
-       * _rxq: passive rssi-snr floor + LinkHealth, fed path-A RSSI +
-       * the IE01 average SNR (the all-paths quantity the passive floor
-       * was validated against; per-path SNR goes to _rxpaths instead).
-       * A frame with no IE_01 SNR (snr_avg=0) still counts toward RSSI.
-       * _rxpaths: per-antenna window means (GetActiveRxPaths). Both
-       * dies are 2 RX chains; C/D read 0 and are excluded by n_chains. */
-      if (ps && !p.RxAtrib.crc_err && !p.RxAtrib.icv_err) {
-        if (ps->rssi[0] > 0)
-          _rxq.add(ps->rssi[0], ps->snr_avg, 0);
-        _rxpaths.add(p.RxAtrib.rssi, p.RxAtrib.snr, p.RxAtrib.evm, 2);
-      }
-      p.Data = std::span<uint8_t>(h.bytes.data(), h.bytes.size());
-      if (packetProcessor)
-        packetProcessor(p);
+  auto emit_packet = [&](Packet &p, const kestrel::KestrelPhySts *ps) {
+    for (int i = 0; i < 4; i++) {
+      p.RxAtrib.rssi[i] = ps ? ps->rssi[i] : 0;
+      p.RxAtrib.snr[i] = ps ? ps->snr[i] : 0;
+      p.RxAtrib.evm[i] = ps ? ps->evm[i] : 0;
     }
-    held.clear();
+    if (ps && !p.RxAtrib.crc_err && !p.RxAtrib.icv_err) {
+      if (ps->rssi[0] > 0)
+        _rxq.add(ps->rssi[0], ps->snr_avg, 0);
+      _rxpaths.add(p.RxAtrib.rssi, p.RxAtrib.snr, p.RxAtrib.evm, 2);
+    }
+    if (packetProcessor)
+      packetProcessor(p);
   };
-  /* The idle flush rides the stop predicate: have USB poll it at least every
-   * 1 ms (its default event wait is 100 ms), so kHoldMax holds on both buses. */
-  _device.set_rx_max_wait_us(1000);
+  auto deliver_held = [&](const kestrel::KestrelPhySts *ps) {
+    for (size_t idx = 0; idx < held_count; ++idx) {
+      HeldRx &h = held_slots[idx];
+      h.p.Data = std::span<uint8_t>(h.bytes.data(), h.bytes.size());
+      emit_packet(h.p, ps);
+    }
+    if (held_count > 0) {
+      held_count = 0;
+      _device.set_rx_max_wait_us(0);
+    }
+  };
+  /* Keep default idle wait (100 ms) when no PPDU is held; drop to 1 ms only
+   * while frames are waiting for a trailing PPDU-status report. */
+  _device.set_rx_max_wait_us(0);
   _rx_running = true;
   struct RunningGuard {
     std::atomic<bool> &f;
@@ -604,28 +601,17 @@ void RtlKestrelDevice::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
             break;
           }
           if (f.rpkt_type == kestrel::RPKT_TYPE_PPDU && f.payload_len >= 8) {
-            /* Full physts parse (header per-path rssi_td + IE01 avg SNR +
-             * IE04..07 per-path SNR/EVM pages) — kestrel::parse_physts_8852.
-             * Cached for the following WIFI frame(s) in the aggregate.
-             * On-air-validated on BOTH dies for the header + IE_01 offsets
-             * (passive floor cross-matches the NHM floor within ~1 dB): the
-             * C8852C physts is bit-identical to the C8852B once its measurement
-             * engine is brought up (the 8852C branch in
-             * kestrel_halbb_rx_bringup + the R_AX_PPDU_STAT no-APP-prepend
-             * config in bb_reset_all) — same header, same IE walk. */
             kestrel::KestrelPhySts ps;
             const bool ps_ok = !f.crc_err && !f.icv_err && kestrel::parse_physts_8852(
                 f.payload, f.payload_len,
                 _variant == kestrel::ChipVariant::C8852C, ps);
-            if (!held.empty())
+            if (held_count > 0)
               deliver_held(kestrel::same_ppdu(f, held_hdr) && ps_ok ? &ps
                                                                      : nullptr);
             cached_since = std::chrono::steady_clock::now();
             cached_report = f;
             cached_phy = ps;
             has_cached_report = ps_ok;
-            /* Trace: raw physts blobs (first few) — the IE-page ground truth
-             * when a per-path metric reads 0 (is the page absent, or zero?). */
             static int physts_dumped = 0;
             if (physts_dumped < 4) {
               ++physts_dumped;
@@ -640,30 +626,43 @@ void RtlKestrelDevice::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
               _logger->trace("Kestrel physts[{}B]: {}", f.payload_len, hex);
             }
           } else if (f.rpkt_type == kestrel::RPKT_TYPE_WIFI && packetProcessor) {
-            if (!held.empty() && !kestrel::same_ppdu(f, held_hdr))
+            if (held_count > 0 && !kestrel::same_ppdu(f, held_hdr))
               deliver_held(nullptr); /* that PPDU's status never came */
             receive_beamforming_feedback(f);
             if (has_cached_report &&
                 (!kestrel::same_ppdu(f, cached_report) ||
                  std::chrono::steady_clock::now() - cached_since > kHoldMax))
               has_cached_report = false;
-            HeldRx h{};
-            Packet &p = h.p;
-            p.RxAtrib.pkt_len = static_cast<uint16_t>(f.payload_len);
-            p.RxAtrib.crc_err = f.crc_err;
-            p.RxAtrib.icv_err = f.icv_err;
-            p.RxAtrib.data_rate = f.rx_rate; /* 9-bit AX code (HE >= 0x180) */
-            p.RxAtrib.bw = f.bw;
-            p.RxAtrib.ppdu_type = f.ppdu_type; /* 7=HE_SU 8=HE_ERSU */
-            p.RxAtrib.ppdu_cnt = f.ppdu_cnt;
-            p.RxAtrib.tsfl = f.freerun_cnt;
-            h.bytes.assign(f.payload, f.payload + f.payload_len);
-            if (held.empty()) {
-              held_hdr = f;
-              held_since = std::chrono::steady_clock::now();
+            auto fill_rx_packet = [&](Packet &p) {
+              p = Packet{};
+              p.RxAtrib.pkt_len = static_cast<uint16_t>(f.payload_len);
+              p.RxAtrib.crc_err = f.crc_err;
+              p.RxAtrib.icv_err = f.icv_err;
+              p.RxAtrib.data_rate = f.rx_rate; /* 9-bit AX code (HE >= 0x180) */
+              p.RxAtrib.bw = f.bw;
+              p.RxAtrib.ppdu_type = f.ppdu_type; /* 7=HE_SU 8=HE_ERSU */
+              p.RxAtrib.ppdu_cnt = f.ppdu_cnt;
+              p.RxAtrib.tsfl = f.freerun_cnt;
+            };
+            if (has_cached_report && held_count == 0) {
+              Packet p{};
+              fill_rx_packet(p);
+              p.Data = std::span<uint8_t>(const_cast<uint8_t *>(f.payload), f.payload_len);
+              emit_packet(p, &cached_phy);
+            } else {
+              if (held_count == held_slots.size())
+                held_slots.emplace_back();
+              HeldRx &h = held_slots[held_count];
+              fill_rx_packet(h.p);
+              h.bytes.assign(f.payload, f.payload + f.payload_len);
+              if (held_count == 0) {
+                held_hdr = f;
+                held_since = std::chrono::steady_clock::now();
+                _device.set_rx_max_wait_us(1000);
+              }
+              ++held_count;
+              if (has_cached_report) deliver_held(&cached_phy);
             }
-            held.push_back(std::move(h));
-            if (has_cached_report) deliver_held(&cached_phy);
           } else if (f.rpkt_type == kestrel::RPKT_TYPE_C2H) {
             handle_c2h(f.payload, f.payload_len);
           }
@@ -676,12 +675,9 @@ void RtlKestrelDevice::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
        * signal-flag pattern every generation's RX loop honours (without it the
        * harness's `timeout` SIGTERM never unblocks the loop). */
       [&]() -> bool {
-        /* Polled every loop pass on the RX thread (PCIe: each idle poll;
-         * USB: each <=100 ms event wait) — bounds a held frame's wait when
-         * its status never arrives and nothing else is received. */
         {
           std::lock_guard<std::mutex> held_lk(held_mu);
-          if (!held.empty() &&
+          if (held_count > 0 &&
               std::chrono::steady_clock::now() - held_since > kHoldMax)
             deliver_held(nullptr);
         }
@@ -1778,6 +1774,11 @@ devourer::AdapterCaps RtlKestrelDevice::GetAdapterCaps() {
 
 bool RtlKestrelDevice::send_packet(const uint8_t *packet, size_t length) {
   std::lock_guard packet_lock(_tx_packet_mutex);
+  std::lock_guard state_lock(_tx_state_mutex);
+  return send_packet_locked(packet, length);
+}
+
+bool RtlKestrelDevice::send_packet_locked(const uint8_t *packet, size_t length) {
   if (!_tx_up) {
     _logger->error("Kestrel: send_packet before InitWrite (TX not up)");
     return false;
@@ -1927,22 +1928,10 @@ bool RtlKestrelDevice::send_packet(const uint8_t *packet, size_t length) {
       }
     }
   }
-  /* No per-packet radiotap rate -> apply the SetTxMode default (DEVOURER_TX_RATE)
-   * so a rate-less frame (the demo beacon) airs at the requested rate/BW rather
-   * than the 6M/20MHz fallback. Mirrors the Jaguar path. */
-  std::optional<devourer::TxMode> tx_mode_default;
-  {
-    std::lock_guard lock(_tx_state_mutex);
-    tx_mode_default = _tx_mode_default;
-  }
-  if (!rate_from_radiotap && !he && tx_mode_default.has_value()) {
-    const devourer::TxMode &m = *tx_mode_default;
+  /* Caller holds _tx_packet_mutex and _tx_state_mutex. */
+  if (!rate_from_radiotap && !he && _tx_mode_default.has_value()) {
+    const devourer::TxMode &m = *_tx_mode_default;
     if (m.mode == devourer::TxMode::Mode::HE) {
-      /* HE expressed natively (tx_mode_to_params has no HE mapping — it would
-       * silently fall back to VHT and the frame would air as a VHT_SU PPDU,
-       * bench-caught via the RX ppdu_type nibble). ER/DCM limits were already
-       * clamped at parse time; a programmatic SetTxMode is clamped here the
-       * same way. */
       unsigned nss = m.he_nss < 1 ? 1 : (m.he_nss > 4 ? 4 : m.he_nss);
       unsigned mcs = m.he_mcs <= 11 ? m.he_mcs : 0;
       tr.bw = m.bw_mhz >= 160 ? 3 : m.bw_mhz >= 80 ? 2 : m.bw_mhz >= 40 ? 1 : 0;
@@ -1977,21 +1966,7 @@ bool RtlKestrelDevice::send_packet(const uint8_t *packet, size_t length) {
   }
   if (!he)
     tr.rate = kestrel::mgn_to_ax_rate(mgn);
-  /* Per-packet TX power: the AX WD descriptor has no power field, but the
-   * fixed-dBm BB target is a 2-RMW rewrite — reprogram it between frames when
-   * the requested level changes (free while it stays constant), and restore
-   * the session offset for a frame without the field. Global, like the J1
-   * BB-swing lever: a HW beacon airing between frames follows the last-written
-   * level. Clamped to the same PA-valid window as SetTxPowerOffsetQdb.
-   *
-   * A SetTxPowerRateDiffs table rides the same rewrite: this family has no
-   * per-rate TXAGC table, so the diff for THIS frame's rate is what shapes it.
-   * A fixed-rate stream therefore still writes once and then costs nothing; an
-   * alternating-rate stream pays the rewrite at each change. A radiotap
-   * DBM_TX_POWER field is an absolute per-frame level and still wins outright,
-   * so a caller can steer a single frame out of the table's shape. */
   {
-    std::lock_guard lock(_tx_state_mutex);
     const int16_t base = _hal.txpwr_base_qdb();
     int eff;
     if (pkt_pwr_db != INT_MIN)
@@ -2014,49 +1989,24 @@ bool RtlKestrelDevice::send_packet(const uint8_t *packet, size_t length) {
   uint8_t ep = _tx_mgmt_q;
   const bool use_data_q = is_data && _tx_data_ok;
   const bool stf = _device.is_usb(); /* USB store-and-forward descriptor bit */
-  /* The 8852C data/mgmt TX descriptor is the 32-byte wd_body_t_v1; the 8852B is
-   * the 24-byte wd_body_t. */
   const uint32_t wd_len = (_variant == kestrel::ChipVariant::C8852C)
                               ? kestrel::WD_BODY_LEN_V1
                               : kestrel::WD_BODY_LEN;
-  /* Per-frame retry limit (DEVOURER_TX_RETRY_LIMIT, default 0 = single-shot,
-   * same contract as the 11ac descriptor families): the AX WD carries it as
-   * wd_info dword1 DATA_TXCNT_LMT with SEL, overriding the per-MACID CCTRL
-   * default. The field counts ATTEMPTS, not retries — measured on the
-   * 8832CU (tests/kestrel_retry_witness.sh: limit-value 2 -> modal 2 on-air
-   * copies, 8 -> 8, where the J3 retries-field gives N+1), so the knob folds
-   * +1 here to keep N-means-N-retries across generations. Value 0 is
-   * hardware-clamped to one attempt (336/336 frames aired exactly once), so
-   * the explicit 1 below is belt-and-braces, not a behavior change. NB the
-   * vendor's hal_sta.c writes its rty_lmt verbatim into the CCTRL twin of
-   * this field — its "retry limit" is off-by-one against 11ac by the same
-   * measurement. */
-  const int rl = _cfg.tx.retry_limit < 0    ? 0
-                 : _cfg.tx.retry_limit > 62 ? 62
-                                            : _cfg.tx.retry_limit;
-  const bool ampdu = is_data && _ampdu.enabled &&
-                     kestrel::data_tid(frame, flen) == _ampdu.tid;
-  const int txcnt = ampdu && _ampdu.no_ack ? 1 : rl + 1;
-  std::vector<uint8_t> tx_buf;
-  const auto seq = _tx_seq.fetch_add(1, std::memory_order_relaxed) & 0xfff;
-  if (use_data_q) {
-    // Ordinary peer unicast needs the same ACK context as its A-MPDU frames.
-    const uint8_t macid = steered ? 1 : kestrel::data_macid(
-        frame, flen, _cfg.rx.ack_responder && _cfg.rx.ack_peer
-                         ? _cfg.rx.ack_peer->bytes.data() : nullptr);
-    kestrel::build_data_txdesc_into(tx_buf, frame, flen, tr, macid, seq, wd_len,
-                                    txcnt, ampdu ? _ampdu.max_num : 0,
-                                    ampdu ? _ampdu.density : 0, stf);
-  } else {
-    kestrel::build_mgnt_txdesc_into(tx_buf, frame, flen, tr, 0, seq, wd_len,
-                                    txcnt, stf);
-  }
+  const uint32_t txd_len = wd_len + kestrel::WD_INFO_LEN;
   if (use_data_q) {
     ep = _device.is_usb() && _variant == kestrel::ChipVariant::C8852B
              ? _device.nth_bulk_out_ep(3 + kestrel::data_qsel(frame, flen))
              : _tx_data_q;
     if (_device.is_usb() && ep == 0) return false;
   }
+  const int rl = _cfg.tx.retry_limit < 0    ? 0
+                 : _cfg.tx.retry_limit > 62 ? 62
+                                            : _cfg.tx.retry_limit;
+  const bool ampdu = is_data && _ampdu.enabled &&
+                     kestrel::data_tid(frame, flen) == _ampdu.tid;
+  const int txcnt = ampdu && _ampdu.no_ack ? 1 : rl + 1;
+  uint8_t *dst = nullptr;
+  const size_t frame_total = static_cast<size_t>(txd_len) + flen;
   if (_tx_usb_agg_active) {
     if (_tx_usb_agg_count == 0)
       _tx_usb_agg_ep = ep;
@@ -2065,23 +2015,41 @@ bool RtlKestrelDevice::send_packet(const uint8_t *packet, size_t length) {
     const size_t bulk_packet_size = _device.speed() >= devourer::kUsbSpeedSuper
                                         ? 1024u
                                         : (_device.speed() == devourer::kUsbSpeedHigh ? 512u : 64u);
-    if (!kestrel::append_usb_tx_frame(_tx_usb_agg_buf, tx_buf,
-                                     wd_len + kestrel::WD_INFO_LEN,
-                                     bulk_packet_size)) {
+    dst = kestrel::append_usb_tx_slot(_tx_usb_agg_buf, frame_total,
+                                      txd_len, bulk_packet_size);
+    if (!dst) {
       _tx_usb_agg_full = true;
       return false;
     }
+  } else {
+    _tx_single_buf.assign(frame_total, 0);
+    dst = _tx_single_buf.data();
+  }
+  const auto seq = _tx_seq.fetch_add(1, std::memory_order_relaxed) & 0xfff;
+  if (use_data_q) {
+    // Ordinary peer unicast needs the same ACK context as its A-MPDU frames.
+    const uint8_t macid = steered ? 1 : kestrel::data_macid(
+        frame, flen, _cfg.rx.ack_responder && _cfg.rx.ack_peer
+                         ? _cfg.rx.ack_peer->bytes.data() : nullptr);
+    kestrel::write_data_txdesc_at(dst, frame, flen, tr, macid, seq, wd_len,
+                                  txcnt, ampdu ? _ampdu.max_num : 0,
+                                  ampdu ? _ampdu.density : 0, stf);
+  } else {
+    kestrel::write_mgnt_txdesc_at(dst, frame, flen, tr, 0, seq, wd_len,
+                                  txcnt, stf);
+  }
+  if (_tx_usb_agg_active) {
     ++_tx_usb_agg_count;
     return true;
   }
   if (_async_tx)
-    return _device.send_packet_ep(ep, tx_buf.data(), tx_buf.size());
-  const int rc = _device.bulk_send_data_sync_ep(ep, tx_buf.data(),
-                                           static_cast<int>(tx_buf.size()), 1000);
-  if (rc < 0 || static_cast<size_t>(rc) != tx_buf.size()) {
+    return _device.send_packet_ep(ep, _tx_single_buf.data(), _tx_single_buf.size());
+  const int rc = _device.bulk_send_data_sync_ep(ep, _tx_single_buf.data(),
+                                           static_cast<int>(_tx_single_buf.size()), 1000);
+  if (rc < 0 || static_cast<size_t>(rc) != _tx_single_buf.size()) {
     _logger->error("Kestrel: send_packet {} 0x{:02x} failed (rc={}, wanted {})",
                    _device.is_usb() ? "bulk-OUT ep" : "PCIe dma-ch", ep, rc,
-                   tx_buf.size());
+                   _tx_single_buf.size());
     return false;
   }
   return true;
@@ -2122,11 +2090,14 @@ size_t RtlKestrelDevice::send_packets(const TxPacketView *pkts,
     _tx_usb_agg_buf.clear();
     size_t accepted = 0;
     size_t i = begin;
-    for (; i < end; ++i) {
-      if (send_packet(pkts[i].data, pkts[i].len))
-        ++accepted;
-      else if (_tx_usb_agg_full)
-        break; // Flush the current batch, then retry this unconsumed frame.
+    {
+      std::lock_guard state_lock(_tx_state_mutex);
+      for (; i < end; ++i) {
+        if (send_packet_locked(pkts[i].data, pkts[i].len))
+          ++accepted;
+        else if (_tx_usb_agg_full)
+          break; // Flush the current batch, then retry this unconsumed frame.
+      }
     }
     begin = i;
     _tx_usb_agg_active = false;

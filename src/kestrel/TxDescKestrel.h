@@ -96,19 +96,30 @@ constexpr uint32_t WD_BODY_LEN_V1 = 32; /* wd_body_t_v1 (8852C data/mgmt TX) */
 constexpr uint32_t WD_INFO_LEN = 24;
 constexpr uint32_t TXD_MGNT_LEN = WD_BODY_LEN + WD_INFO_LEN; /* 48 */
 
-inline bool append_usb_tx_frame(std::vector<uint8_t> &aggregate,
-                                const std::vector<uint8_t> &frame,
-                                size_t descriptor_length,
-                                size_t bulk_packet_size) {
+inline uint8_t *append_usb_tx_slot(std::vector<uint8_t> &aggregate,
+                                   size_t frame_total_len,
+                                   size_t descriptor_length,
+                                   size_t bulk_packet_size) {
   // Vendor RTW_WKARD_USB_TXAGG_BULK_END_WD: a WD ending exactly at a
   // USB packet boundary must start a new transfer, before consuming its data.
   if (!aggregate.empty() &&
       (aggregate.size() + descriptor_length) % bulk_packet_size == 0)
-    return false;
+    return nullptr;
   const size_t offset = aggregate.size();
-  const size_t aligned = (frame.size() + 7u) & ~size_t{7u};
+  const size_t aligned = (frame_total_len + 7u) & ~size_t{7u};
   aggregate.resize(offset + aligned, 0);
-  std::memcpy(aggregate.data() + offset, frame.data(), frame.size());
+  return aggregate.data() + offset;
+}
+
+inline bool append_usb_tx_frame(std::vector<uint8_t> &aggregate,
+                                const std::vector<uint8_t> &frame,
+                                size_t descriptor_length,
+                                size_t bulk_packet_size) {
+  uint8_t *dst = append_usb_tx_slot(aggregate, frame.size(), descriptor_length,
+                                    bulk_packet_size);
+  if (!dst)
+    return false;
+  std::memcpy(dst, frame.data(), frame.size());
   return true;
 }
 
@@ -193,6 +204,30 @@ inline uint32_t wd_info_dword1(const uint8_t *frame, uint32_t frame_len,
   return d1;
 }
 
+inline void write_mgnt_txdesc_at(uint8_t *wd,
+                                 const uint8_t *frame,
+                                 uint32_t frame_len,
+                                 const TxRate &r, uint8_t macid,
+                                 uint16_t seq,
+                                 uint32_t wd_body_len = WD_BODY_LEN,
+                                 int txcnt_lmt = -1,
+                                 bool stf_mode = true) {
+  /* Caller provides zero-initialized storage of at least txd_len + frame_len bytes. */
+  const uint32_t txd_len = wd_body_len + WD_INFO_LEN;
+  txd_put_le32(wd + 0, (stf_mode ? txd::STF_MODE : 0u) | txd::WDINFO_EN |
+                           (static_cast<uint32_t>(MAC_AX_DMA_B0MG)
+                            << txd::CH_DMA_SH));
+  txd_put_le32(wd + 8,
+               (static_cast<uint32_t>(frame_len & 0x3fff) << txd::TXPKTSIZE_SH) |
+                   (static_cast<uint32_t>(MAC_AX_MG0_SEL) << txd::QSEL_SH) |
+                   (static_cast<uint32_t>(macid & 0x7f) << txd::MACID_SH));
+  txd_put_le32(wd + 12, static_cast<uint32_t>(seq & 0xfff) << txd::WIFI_SEQ_SH);
+  if (const uint32_t d1 = wd_info_dword1(frame, frame_len, txcnt_lmt))
+    txd_put_le32(wd + wd_body_len + 4, d1);
+  put_txdesc_rate(wd, wd_body_len, r);
+  std::memcpy(wd + txd_len, frame, frame_len);
+}
+
 inline void build_mgnt_txdesc_into(std::vector<uint8_t> &buf,
                                    const uint8_t *frame,
                                               uint32_t frame_len,
@@ -201,44 +236,10 @@ inline void build_mgnt_txdesc_into(std::vector<uint8_t> &buf,
                                               uint32_t wd_body_len = WD_BODY_LEN,
                                               int txcnt_lmt = -1,
                                               bool stf_mode = true) {
-  /* The 8852C data/mgmt TX descriptor is the 32-byte wd_body_t_v1 (dwords 6/7
-   * added, dword0-5 field layout identical); the 8852B is the 24-byte wd_body_t.
-   * A short WD desyncs the MAC TX parser and the frame never airs (buffer still
-   * drains). wd_info + frame follow the WD body. */
   const uint32_t txd_len = wd_body_len + WD_INFO_LEN;
   buf.assign(txd_len + frame_len, 0);
-  uint8_t *wd = buf.data();
-
-  /* wd_body dword0: [STF_MODE] | CH_DMA=B0MG | WDINFO_EN (usb_pkt_ofst=0).
-   * STF_MODE is the USB store-and-forward bit; the PCIe WD page carries the
-   * frame by address instead (the transport sets WD_PAGE / ADDR_INFO_NUM). */
-  txd_put_le32(wd + 0, (stf_mode ? txd::STF_MODE : 0u) | txd::WDINFO_EN |
-                           (static_cast<uint32_t>(MAC_AX_DMA_B0MG)
-                            << txd::CH_DMA_SH));
-  /* dword1 = 0 */
-  /* wd_body dword2: TXPKTSIZE | QSEL=MG0 | MACID. */
-  txd_put_le32(wd + 8,
-               (static_cast<uint32_t>(frame_len & 0x3fff) << txd::TXPKTSIZE_SH) |
-                   (static_cast<uint32_t>(MAC_AX_MG0_SEL) << txd::QSEL_SH) |
-                   (static_cast<uint32_t>(macid & 0x7f) << txd::MACID_SH));
-  /* wd_body dword3: WIFI_SEQ (sw_seq). */
-  txd_put_le32(wd + 12, static_cast<uint32_t>(seq & 0xfff) << txd::WIFI_SEQ_SH);
-  /* dword4,5 (+ v1 dword6,7) = 0 */
-
-  /* wd_info dword1: BMC for a group-addressed RA (without it the fw treats
-   * the unacked broadcast as a failed unicast and retransmits it to the
-   * retry limit, ~45x the airtime; addr1 is at frame offset 4) + the
-   * per-frame TX-count limit. */
-  if (const uint32_t d1 = wd_info_dword1(frame, frame_len, txcnt_lmt))
-    txd_put_le32(wd + wd_body_len + 4, d1);
-
-  /* Rate fields: force the rate (USERATE_SEL) + DATARATE + BW + GI/LTF +
-   * LDPC/STBC + no fallback. On the 8852B (24-byte wd_body) these all live in
-   * wd_info dword0; on the 8852C (32-byte wd_body_t_v1) the rate word moved to
-   * wd_body dword7 and only LDPC/STBC/DISDATAFB stay in wd_info dword0. */
-  put_txdesc_rate(wd, wd_body_len, r);
-
-  std::memcpy(wd + txd_len, frame, frame_len);
+  write_mgnt_txdesc_at(buf.data(), frame, frame_len, r, macid, seq, wd_body_len,
+                       txcnt_lmt, stf_mode);
 }
 
 inline std::vector<uint8_t> build_mgnt_txdesc(const uint8_t *frame,
@@ -277,6 +278,43 @@ inline uint8_t data_macid(const uint8_t *frame, uint32_t frame_len,
 
 /* Vendor band-0/WMM0 QoS mapping. 8852B AC0..3 use BULKOUTID3..6;
  * 8852C keeps its existing DMA endpoint while selecting the MAC queue. */
+inline void write_data_txdesc_at(uint8_t *wd,
+                                 const uint8_t *frame,
+                                 uint32_t frame_len,
+                                 const TxRate &r, uint8_t macid,
+                                 uint16_t seq,
+                                 uint32_t wd_body_len = WD_BODY_LEN,
+                                 int txcnt_lmt = -1,
+                                 uint8_t ampdu_max_num = 0,
+                                 uint8_t ampdu_density = 0,
+                                 bool stf_mode = true) {
+  const uint32_t txd_len = wd_body_len + WD_INFO_LEN;
+  const uint8_t tid = data_tid(frame, frame_len);
+  const uint8_t qsel = data_qsel(frame, frame_len);
+  constexpr uint8_t indicators[8]{0, 0, 1, 1, 0, 1, 0, 1};
+  const uint8_t dma = stf_mode && wd_body_len == WD_BODY_LEN
+                          ? qsel : MAC_AX_DATA_CH0;
+  txd_put_le32(wd + 0, (stf_mode ? txd::STF_MODE : 0u) | txd::WDINFO_EN |
+                           (static_cast<uint32_t>(dma)
+                            << txd::CH_DMA_SH));
+  txd_put_le32(wd + 8,
+               (static_cast<uint32_t>(frame_len & 0x3fff) << txd::TXPKTSIZE_SH) |
+                   (static_cast<uint32_t>(qsel) << txd::QSEL_SH) |
+                   (tid < 8 && indicators[tid] ? txd::TID_IND : 0) |
+                   (static_cast<uint32_t>(macid & 0x7f) << txd::MACID_SH));
+  txd_put_le32(wd + 12, (static_cast<uint32_t>(seq & 0xfff) << txd::WIFI_SEQ_SH) |
+                            (ampdu_max_num ? txd::AGG_EN : 0));
+  if (const uint32_t d1 = wd_info_dword1(frame, frame_len, txcnt_lmt) |
+                          (ampdu_max_num ? ampdu_max_num - 1u : 0u))
+    txd_put_le32(wd + wd_body_len + 4, d1);
+  if (ampdu_max_num)
+    txd_put_le32(wd + wd_body_len + 8,
+                 static_cast<uint32_t>(ampdu_density & 7u)
+                     << txd::AMPDU_DENSITY_SH);
+  put_txdesc_rate(wd, wd_body_len, r);
+  std::memcpy(wd + txd_len, frame, frame_len);
+}
+
 inline void build_data_txdesc_into(std::vector<uint8_t> &buf,
                                    const uint8_t *frame,
                                               uint32_t frame_len,
@@ -289,37 +327,8 @@ inline void build_data_txdesc_into(std::vector<uint8_t> &buf,
                                               bool stf_mode = true) {
   const uint32_t txd_len = wd_body_len + WD_INFO_LEN;
   buf.assign(txd_len + frame_len, 0);
-  uint8_t *wd = buf.data();
-  const uint8_t tid = data_tid(frame, frame_len);
-  const uint8_t qsel = data_qsel(frame, frame_len);
-  constexpr uint8_t indicators[8]{0, 0, 1, 1, 0, 1, 0, 1};
-  const uint8_t dma = stf_mode && wd_body_len == WD_BODY_LEN
-                          ? qsel : MAC_AX_DATA_CH0;
-  txd_put_le32(wd + 0, (stf_mode ? txd::STF_MODE : 0u) | txd::WDINFO_EN |
-                           (static_cast<uint32_t>(dma)
-                            << txd::CH_DMA_SH));
-  /* dword1 = shcut_camid = 0 */
-  /* dword2: TXPKTSIZE | QSEL/TID_IND | MACID. */
-  txd_put_le32(wd + 8,
-               (static_cast<uint32_t>(frame_len & 0x3fff) << txd::TXPKTSIZE_SH) |
-                   (static_cast<uint32_t>(qsel) << txd::QSEL_SH) |
-                   (tid < 8 && indicators[tid] ? txd::TID_IND : 0) |
-                   (static_cast<uint32_t>(macid & 0x7f) << txd::MACID_SH));
-  /* Vendor trx_desc_8852b.c: AGG_EN in body dword3; max count is encoded
-   * as N-1 in info dword1, density in info dword2. */
-  txd_put_le32(wd + 12, (static_cast<uint32_t>(seq & 0xfff) << txd::WIFI_SEQ_SH) |
-                            (ampdu_max_num ? txd::AGG_EN : 0));
-  /* wd_info dword1: BMC + per-frame TX-count limit. */
-  if (const uint32_t d1 = wd_info_dword1(frame, frame_len, txcnt_lmt) |
-                          (ampdu_max_num ? ampdu_max_num - 1u : 0u))
-    txd_put_le32(wd + wd_body_len + 4, d1);
-  if (ampdu_max_num)
-    txd_put_le32(wd + wd_body_len + 8,
-                 static_cast<uint32_t>(ampdu_density & 7u)
-                     << txd::AMPDU_DENSITY_SH);
-  /* Rate fields: same split as mgmt (V1 -> wd_body dword7, else wd_info d0). */
-  put_txdesc_rate(wd, wd_body_len, r);
-  std::memcpy(wd + txd_len, frame, frame_len);
+  write_data_txdesc_at(buf.data(), frame, frame_len, r, macid, seq, wd_body_len,
+                       txcnt_lmt, ampdu_max_num, ampdu_density, stf_mode);
 }
 
 inline std::vector<uint8_t> build_data_txdesc(const uint8_t *frame,
